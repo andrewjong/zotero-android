@@ -2,7 +2,9 @@ package org.zotero.android.screens.reader
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.RectF
 import androidx.compose.ui.text.TextStyle
 import androidx.lifecycle.SavedStateHandle
@@ -13,7 +15,9 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import io.realm.OrderedCollectionChangeSet
 import io.realm.RealmObjectChangeListener
 import io.realm.RealmResults
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.debounce
@@ -22,6 +26,8 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.greenrobot.eventbus.EventBus
 import org.greenrobot.eventbus.Subscribe
 import org.greenrobot.eventbus.ThreadMode
@@ -59,6 +65,7 @@ import org.zotero.android.database.requests.ReadItemDbRequest
 import org.zotero.android.database.requests.StorePageForItemDbRequest
 import org.zotero.android.database.requests.key
 import org.zotero.android.documentworker.DocumentWorkerController
+import org.zotero.android.pdfworker.PdfWorkerExportController
 import org.zotero.android.files.FileStore
 import org.zotero.android.helpers.FileHelper
 import org.zotero.android.helpers.formatter.iso8601DateFormatV3
@@ -104,6 +111,7 @@ import org.zotero.android.screens.reader.settings.data.ReaderSettingsChangeResul
 import org.zotero.android.screens.reader.sidebar.data.ReaderHistoryTrackingEvent
 import org.zotero.android.screens.reader.sidebar.data.ReaderRequestAnnotationImageRenderEventStream
 import org.zotero.android.screens.reader.sidebar.data.ReaderRequestThumbnailRenderEventStream
+import org.zotero.android.screens.reader.sidebar.data.ReaderThumbnailsInvalidatedEventStream
 import org.zotero.android.screens.reader.sidebar.data.ReaderScrollReaderIfNeededEvent
 import org.zotero.android.screens.reader.sidebar.data.ReaderSliderOptions
 import org.zotero.android.screens.reader.sidebar.data.ReaderWrapperOutline
@@ -130,6 +138,10 @@ import javax.inject.Inject
 import kotlin.concurrent.timerTask
 import kotlin.math.roundToInt
 
+private const val TRIM_MEMORY_AFTER_NAVIGATION_DELAY_MS = 1500L
+private const val RENDERER_GONE_WINDOW_MS = 60_000L
+private const val MAX_RENDERER_RECOVERIES_IN_WINDOW = 3
+
 @HiltViewModel
 class ReaderViewModel @Inject constructor(
     private val defaults: Defaults,
@@ -148,11 +160,13 @@ class ReaderViewModel @Inject constructor(
     private val readerSearchTermEventStream: ReaderSearchTermEventStream,
     private val webCallChainEventStream: ReaderWebCallChainEventStream,
     private val readerRequestThumbnailRenderEventStream: ReaderRequestThumbnailRenderEventStream,
+    private val readerThumbnailsInvalidatedEventStream: ReaderThumbnailsInvalidatedEventStream,
     private val readerRequestAnnotationImageRenderEventStream: ReaderRequestAnnotationImageRenderEventStream,
     private val readerWebCallChainExecutor: ReaderWebCallChainExecutor,
     private val lastReadWatcher: LastReadWatcher,
     private val progressHandler: SyncProgressHandler,
     private val documentWorkerController: DocumentWorkerController,
+    private val pdfWorkerExportController: PdfWorkerExportController,
 
     stateHandle: SavedStateHandle,
 ) : BaseViewModel2<ReaderViewState, ReaderViewEffect>(ReaderViewState())  {
@@ -167,7 +181,10 @@ class ReaderViewModel @Inject constructor(
     private var readerWebView: ReaderCustomWebView? = null
     private var annotations = mutableMapOf<String, ReaderAnnotation?>()
     private var texts = mutableMapOf<String, Pair<String, Map<TextStyle, String>>?>()
-    private val onCommentChangeFlow = MutableStateFlow<Pair<String, String>?>(null)
+    private var pendingComment: Pair<String, String>? = null
+    private var pendingCommentJob: Job? = null
+    private var trimMemoryJob: Job? = null
+    private val commentDispatchMutex = Mutex()
     private var comments = mutableMapOf<String, String>()
     private val onOutlineSearchStateFlow = MutableStateFlow("")
     private val onAnnotationSearchStateFlow = MutableStateFlow("")
@@ -185,6 +202,10 @@ class ReaderViewModel @Inject constructor(
     private var annotationEditReaderKey: String? = null
 
     private var savedSearchTerm = ""
+    private var currentSearchResultIndex = -1
+    private var searchResultsTotal = 0
+    private var currentSearchResultPositionJson: String? = null
+    private var lastSentFindIndex: Int? = null
 
     var activeLineWidth: Float = 0.0f
     var activeEraserSize: Float = 0.0f
@@ -220,7 +241,26 @@ class ReaderViewModel @Inject constructor(
     @Subscribe(threadMode = ThreadMode.MAIN)
     fun onEvent(result: ReaderSearchResultSelected) {
         viewModelScope.launch {
-            readerWebCallChainExecutor.selectSearchResult(result.index)
+            if (viewState.fileType == ReaderFileType.PDF && !viewState.readingModeEnabled) {
+                readerWebCallChainExecutor.selectPdfSearchResult(
+                    index = result.index,
+                    currentIndex = currentSearchResultIndex,
+                    total = searchResultsTotal,
+                    currentPositionJson = currentSearchResultPositionJson,
+                )
+                if (result.index != currentSearchResultIndex) {
+                    currentSearchResultIndex = result.index
+                    // Stale until the reader publishes the new current result.
+                    currentSearchResultPositionJson = null
+                }
+            } else {
+                val isRepeat = result.index == lastSentFindIndex && searchResultsTotal > 1
+                readerWebCallChainExecutor.selectSearchResult(
+                    index = result.index,
+                    intermediateIndex = if (!isRepeat) null else if (result.index == 0) 1 else result.index - 1,
+                )
+                lastSentFindIndex = result.index
+            }
         }
     }
 
@@ -278,10 +318,39 @@ class ReaderViewModel @Inject constructor(
     fun onEvent(result: ReaderHistoryTrackingEvent) {
         viewModelScope.launch {
             if (result.suspend) {
+                trimMemoryJob?.cancel()
                 readerWebCallChainExecutor.beginNavigation()
             } else {
                 readerWebCallChainExecutor.endNavigation()
+                trimMemoryJob?.cancel()
+                trimMemoryJob = viewModelScope.launch {
+                    delay(TRIM_MEMORY_AFTER_NAVIGATION_DELAY_MS)
+                    trimReaderMemory("scrub end")
+                }
             }
+        }
+    }
+
+    private fun trimReaderMemory(reason: String) {
+        viewModelScope.launch {
+            val result = readerWebCallChainExecutor.trimMemory()
+            Timber.d("ReaderTrimMemory: reason=$reason result=$result")
+        }
+    }
+
+    private val trimMemoryCallbacks = object : ComponentCallbacks2 {
+        override fun onTrimMemory(level: Int) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                trimReaderMemory("onTrimMemory level=$level")
+            }
+        }
+
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            //no-op
+        }
+
+        override fun onLowMemory() {
+            trimReaderMemory("onLowMemory")
         }
     }
 
@@ -332,6 +401,7 @@ class ReaderViewModel @Inject constructor(
                 val string = data?.term ?: ""
                 savedSearchTerm = string
                 if (string.isEmpty()) {
+                    lastSentFindIndex = null
                     readerWebCallChainExecutor.clearSearch()
                     readerSearchResultsEventStream.emitAsync(
                         ReaderSearchResultsData(
@@ -380,6 +450,7 @@ class ReaderViewModel @Inject constructor(
         this.isTablet = isTablet
 
         EventBus.getDefault().register(this)
+        context.registerComponentCallbacks(trimMemoryCallbacks)
 
         initState()
         setupWebCallChainEventStream()
@@ -388,7 +459,6 @@ class ReaderViewModel @Inject constructor(
         startObservingRequestThumbnailRender()
         startObservingRequestAnnotationImageRender()
 
-        setupCommentChangeFlow()
         setupAnnotationSearchStateFlow()
         setupOutlineSearchStateFlow()
 
@@ -396,6 +466,9 @@ class ReaderViewModel @Inject constructor(
         this.activeEraserSize = defaults.getActiveEraserSize()
         this.activeFontSize = defaults.getActiveFontSize()
 
+        updateState {
+            copy(toolbarPosition = defaults.getReaderToolbarPosition())
+        }
         updateState {
             copy(toolColors = mapOf(
                 ReaderAnnotationTool.highlight to defaults.getHighlightColorHex(),
@@ -433,7 +506,28 @@ class ReaderViewModel @Inject constructor(
 
             override fun onCopy(): Boolean = copySelectedTextToClipboard()
         }
-        readerWebCallChainExecutor.start(webView = webView, file = this.readerFile)
+        readerWebCallChainExecutor.start(
+            webView = webView,
+            file = this.readerFile,
+            onRendererGone = ::onReaderRendererGone,
+        )
+    }
+
+    private val rendererGoneTimestamps = mutableListOf<Long>()
+
+    private fun onReaderRendererGone(didCrash: Boolean) {
+        val now = System.currentTimeMillis()
+        rendererGoneTimestamps.removeAll { now - it > RENDERER_GONE_WINDOW_MS }
+        rendererGoneTimestamps.add(now)
+        Timber.e("ReaderViewModel: web content process gone, didCrash=$didCrash, count in window=${rendererGoneTimestamps.size}")
+        trimMemoryJob?.cancel()
+        if (rendererGoneTimestamps.size > MAX_RENDERER_RECOVERIES_IN_WINDOW) {
+            triggerEffect(ReaderViewEffect.NavigateBack)
+            return
+        }
+        updateState {
+            copy(isReaderLoading = true, webViewGeneration = webViewGeneration + 1)
+        }
     }
 
     private fun copyReaderFiles() {
@@ -700,35 +794,8 @@ class ReaderViewModel @Inject constructor(
             this.selectedTextParams?.get("annotation")?.asJsonObject ?: return
         val params = params(textParams, type) ?: return
 
-        val annotations = if (viewState.fileType == ReaderFileType.PDF) {
-            parsePdfJson(
-                pdfAnnotations = JsonArray().apply { add(params) },
-                author = this.username,
-                isAuthor = true
-            )
-        } else {
-            parseHtmlEpubJson(
-                annotations = JsonArray().apply { add(params) },
-                author = this.username,
-                isAuthor = true
-            )
-        }
-
         clearSelectedTextParams()
-        for (annotation in annotations) {
-            this.annotations[annotation.key] = annotation
-        }
-
-        readerWebCallChainExecutor.updateView(
-            modifications = JsonArray(),
-            insertions = JsonArray().apply { add(params) },
-            deletions = JsonArray()
-        )
-        if (viewState.fileType == ReaderFileType.PDF) {
-            createPdfDatabaseAnnotations(annotations = annotations as List<PDFDocumentAnnotation>)
-        } else {
-            createHtmlEpubDatabaseAnnotations(annotations = annotations as List<NewReaderAnnotation>)
-        }
+        readerWebCallChainExecutor.addAnnotation(params)
     }
 
 
@@ -823,8 +890,11 @@ class ReaderViewModel @Inject constructor(
 
     private fun saveAnnotations(params: JsonObject) {
         val rawAnnotations = params["annotations"]?.asJsonArray
-        if (rawAnnotations == null || rawAnnotations.isEmpty()) {
-            Timber.e("ReaderViewModel: annotations missing or empty - ${params["annotations"] ?: emptyList<String>()}")
+        if (rawAnnotations == null) {
+            Timber.e("ReaderViewModel: annotations missing - ${params["annotations"] ?: emptyList<String>()}")
+            return
+        }
+        if (rawAnnotations.isEmpty()) {
             return
         }
         val annotations = if (viewState.fileType == ReaderFileType.PDF) {
@@ -842,7 +912,7 @@ class ReaderViewModel @Inject constructor(
         }
 
         // Disable annotation tool & select annotation
-        val annotation = annotations.firstOrNull {it.type == AnnotationType.note }
+        val annotation = annotations.firstOrNull { it.type == AnnotationType.note && this.annotations[it.key] == null }
         if (annotation != null && viewState.activeTool != null) {
             toggle(viewState.activeTool!!)
         }
@@ -860,13 +930,29 @@ class ReaderViewModel @Inject constructor(
                 createHtmlEpubDatabaseAnnotations(annotations = newAnnotations as List<NewReaderAnnotation>)
             }
         }
+        val isHistoryChange = params["history"]?.takeIf { !it.isJsonNull }?.asBoolean ?: false
         for (editedAnnotation in editedAnnotations) {
             this.annotations[editedAnnotation.key] = editedAnnotation
+            if (isHistoryChange) {
+                showCommentChangedByHistory(editedAnnotation)
+            }
             if (viewState.fileType == ReaderFileType.PDF) {
                 editedAnnotation as PDFDocumentAnnotation
                 updatePdfDatabaseAnnotation(editedAnnotation)
             } else {
                 updateHtmlEpubDatabaseAnnotation(editedAnnotation as NewReaderAnnotation)
+            }
+        }
+    }
+
+    private fun showCommentChangedByHistory(annotation: ReaderAnnotation) {
+        if (annotation.type == AnnotationType.text) {
+            return
+        }
+        this.comments[annotation.key] = annotation.comment
+        if (viewState.commentFocusKey == annotation.key) {
+            updateState {
+                copy(commentFocusText = annotation.comment)
             }
         }
     }
@@ -1044,28 +1130,8 @@ class ReaderViewModel @Inject constructor(
     }
 
     private fun setComment(key: String, comment: String) {
-        val htmlComment = comment //TODO convert to HTML
         this.comments[key] = comment
-
-        val values = mapOf(KeyBaseKeyPair(key = FieldKeys.Item.Annotation.comment, baseKey = null) to htmlComment)
-        val request = editItemFieldsDbRequestFactory.create(
-            key = key,
-            libraryId = this.library.identifier,
-            fieldValues = values,
-        )
-
-        viewModelScope.launch {
-            perform(
-                dbWrapper = dbWrapperMain,
-                request = request
-            ).ifFailure {
-                Timber.e(it, "ReaderViewModel: can't set comment $key")
-                updateState {
-                    copy(error = Error.cantUpdateAnnotation)
-                }
-                return@launch
-            }
-        }
+        editAnnotation(key = key, comment = comment)
     }
 
     fun setCommentActive(isActive: Boolean) {
@@ -1077,6 +1143,30 @@ class ReaderViewModel @Inject constructor(
     private fun deselectSelectedAnnotation() {
         updateState {
             copy(selectedAnnotationKey = null)
+        }
+    }
+
+    fun onUndoClick() {
+        viewModelScope.launch {
+            flushPendingComment()
+            readerWebCallChainExecutor.undo()
+        }
+    }
+
+    fun onRedoClick() {
+        viewModelScope.launch {
+            flushPendingComment()
+            readerWebCallChainExecutor.redo()
+        }
+    }
+
+    private suspend fun flushPendingComment() {
+        commentDispatchMutex.withLock {
+            val (key, comment) = pendingComment ?: return
+            pendingComment = null
+            this.comments[key] = comment
+            val changes = annotationChanges(key = key, comment = comment) ?: return
+            readerWebCallChainExecutor.editAnnotation(changes)
         }
     }
 
@@ -1265,6 +1355,7 @@ class ReaderViewModel @Inject constructor(
             jsons.add(json)
             sortedKeys.add(annotation.key)
             annotations[item.key] = annotation
+            lastReaderJsonByKey[item.key] = json.contentKey()
         }
         return Triple(sortedKeys, annotations, jsons)
     }
@@ -1300,6 +1391,19 @@ class ReaderViewModel @Inject constructor(
     private var ignoreDbCallbackOnReaderInsertionItemKey : String? = null
 
     private val ignoreDbCallbackOnReaderModificationItemKeys = mutableSetOf<String>()
+
+    private val lastReaderJsonByKey = mutableMapOf<String, String>()
+
+    private fun JsonObject.contentKey(): String {
+        val builder = StringBuilder()
+        for ((name, value) in entrySet()) {
+            if (name == "dateModified") {
+                continue
+            }
+            builder.append(name).append('=').append(value).append(';')
+        }
+        return builder.toString()
+    }
 
     fun update(
         changeSet: OrderedCollectionChangeSet,
@@ -1344,11 +1448,13 @@ class ReaderViewModel @Inject constructor(
             annotations[key] = annotation
             val isOwnEditEcho = ignoreDbCallbackOnReaderModificationItemKeys.remove(key)
             val isSyncResponseVersionBump = item.changeType == UpdatableChangeType.syncResponse.name
-            if (!isOwnEditEcho && !isSyncResponseVersionBump) {
+            val contentKey = json.contentKey()
+            val isUnchanged = lastReaderJsonByKey.put(key, contentKey) == contentKey
+            if (!isOwnEditEcho && !isSyncResponseVersionBump && !isUnchanged) {
                 updatedPdfAnnotations.add(json)
             }
 
-            if (!isSyncResponseVersionBump &&
+            if (!isSyncResponseVersionBump && !isUnchanged &&
                 (annotation.type == AnnotationType.image || annotation.type == AnnotationType.ink || annotation.type == AnnotationType.text)
             ) {
                 readerRequestAnnotationImageRenderEventStream.emitAsync(listOf(key))
@@ -1401,6 +1507,7 @@ class ReaderViewModel @Inject constructor(
 
             val key = keys.removeAt(index)
             annotations[key] = null
+            lastReaderJsonByKey.remove(key)
             deletedPdfAnnotations.add(key)
             Timber.i("ReaderViewModel: delete key $key")
 
@@ -1433,6 +1540,7 @@ class ReaderViewModel @Inject constructor(
 
             keys.add(index, item.key)
             annotations[item.key] = annotation
+            lastReaderJsonByKey[item.key] = json.contentKey()
             if (viewState.annotationPopoverKey == item.key) {
                 popoverWasInserted = true
             }
@@ -1601,6 +1709,7 @@ class ReaderViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        context.unregisterComponentCallbacks(trimMemoryCallbacks)
         EventBus.getDefault().unregister(this)
         progressHandler.unMuteProgressToolbarForScreen()
 
@@ -1650,6 +1759,12 @@ class ReaderViewModel @Inject constructor(
                 deselectSelectedAnnotation()
             }
             is ReaderWebData.processDocumentSearchResults -> {
+                val resultParams = successValue.params.get("params")?.takeIf { it.isJsonObject }?.asJsonObject
+                currentSearchResultIndex = resultParams?.get("index")?.takeIf { it.isJsonPrimitive }?.asInt ?: -1
+                searchResultsTotal = resultParams?.get("total")?.takeIf { it.isJsonPrimitive }?.asInt ?: 0
+                currentSearchResultPositionJson = resultParams?.get("annotation")
+                    ?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("position")?.takeIf { it.isJsonObject }?.toString()
                 readerSearchResultsEventStream.emitAsync(
                     ReaderSearchResultsData(
                         successValue.params
@@ -1658,6 +1773,14 @@ class ReaderViewModel @Inject constructor(
             }
             is ReaderWebData.saveAnnotations -> {
                 saveAnnotations(successValue.params)
+            }
+            is ReaderWebData.deleteAnnotations -> {
+                remove(successValue.keys)
+            }
+            is ReaderWebData.setUndoRedoState -> {
+                updateState {
+                    copy(canUndo = successValue.canUndo, canRedo = successValue.canRedo)
+                }
             }
             is ReaderWebData.selectAnnotationFromDocument -> {
                 selectAnnotationFromDocument(successValue.key, successValue.inlineTextEditing)
@@ -1927,6 +2050,23 @@ class ReaderViewModel @Inject constructor(
         }
     }
 
+    fun onToolbarPositionChange(position: ReaderToolbarPosition) {
+        defaults.setReaderToolbarPosition(position)
+        updateState {
+            copy(
+                toolbarPosition = position,
+                // A pinned toolbar takes the place of the top bar, which also hides the sidebar button.
+                showSideBar = showSideBar && position != ReaderToolbarPosition.Pinned,
+            )
+        }
+    }
+
+    fun onToolbarDragChange(isDragging: Boolean) {
+        updateState {
+            copy(isToolbarDragging = isDragging)
+        }
+    }
+
     fun toggleToolbarButton() {
         updateState {
             copy(showCreationToolbar = !viewState.showCreationToolbar)
@@ -1971,7 +2111,12 @@ class ReaderViewModel @Inject constructor(
         updateState {
             copy(commentFocusText = comment)
         }
-        onCommentChangeFlow.tryEmit(annotationKey to comment)
+        pendingComment = annotationKey to comment
+        pendingCommentJob?.cancel()
+        pendingCommentJob = viewModelScope.launch {
+            delay(500)
+            flushPendingComment()
+        }
     }
 
     private fun searchAnnotations(term: String) {
@@ -2159,6 +2304,65 @@ class ReaderViewModel @Inject constructor(
         }
     }
 
+    fun onShareButtonTapped() {
+        updateState {
+            copy(showSharePopup = true)
+        }
+    }
+
+    fun dismissSharePopup() {
+        updateState {
+            copy(showSharePopup = false)
+        }
+    }
+
+    fun onExportPdf() {
+        dismissSharePopup()
+        triggerEffect(ReaderViewEffect.ExportPdf(this.originalFile))
+    }
+
+    fun onExportAnnotatedPdf() {
+        dismissSharePopup()
+        if (viewState.isExportingPdf) {
+            return
+        }
+        updateState {
+            copy(isExportingPdf = true)
+        }
+        viewModelScope.launch {
+            try {
+                val annotationsJson = loadPdfAnnotationsJsonForExport()
+                val exportedFile = pdfWorkerExportController.exportWithAnnotations(
+                    file = this@ReaderViewModel.originalFile,
+                    annotationsJson = annotationsJson,
+                )
+                triggerEffect(ReaderViewEffect.ExportPdf(exportedFile))
+            } catch (e: TimeoutCancellationException) {
+                Timber.e(e, "ReaderViewModel: annotated pdf export timed out")
+                triggerEffect(ReaderViewEffect.ShowPdfExportFailed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.e(e, "ReaderViewModel: can't export annotated pdf")
+                triggerEffect(ReaderViewEffect.ShowPdfExportFailed)
+            } finally {
+                updateState {
+                    copy(isExportingPdf = false)
+                }
+            }
+        }
+    }
+
+    private fun loadPdfAnnotationsJsonForExport(): String {
+        val (_, items) = loadItemAnnotations() ?: throw IllegalStateException("Can't load annotations")
+        val jsons = JsonArray()
+        for (item in items) {
+            val json = item.pdfAnnotation?.second ?: continue
+            jsons.add(json)
+        }
+        return jsons.toString()
+    }
+
     fun onMoreOptionsForItemClicked() {
         annotationEditReaderKey = viewState.selectedAnnotationKey
 
@@ -2194,6 +2398,14 @@ class ReaderViewModel @Inject constructor(
         text: String,
         key: String
     ) {
+        val annotation = this.annotations[key]
+        if (annotation != null && annotation.type == type && annotation.pageLabel == pageLabel
+            && (annotation.text ?: "") == text
+        ) {
+            editAnnotation(key = key, color = color, fontSize = fontSize, lineWidth = lineWidth)
+            return
+        }
+
         val values = mapOf(
             KeyBaseKeyPair(
                 key = FieldKeys.Item.Annotation.type,
@@ -2237,7 +2449,9 @@ class ReaderViewModel @Inject constructor(
 
     private fun removeAnnotation(key: String) {
         //TODO hide popover
-        remove(listOf(key))
+        viewModelScope.launch {
+            readerWebCallChainExecutor.deleteAnnotations(listOf(key))
+        }
     }
 
     private fun remove(keys: List<String>) {
@@ -2256,24 +2470,20 @@ class ReaderViewModel @Inject constructor(
         }
     }
 
-    private fun setupCommentChangeFlow() {
-        onCommentChangeFlow
-            .debounce(500)
-            .map { data ->
-                if (data != null) {
-                    setComment(key = data.first, comment = data.second)
-                }
-            }
-            .launchIn(viewModelScope)
-    }
-
     fun showToolOptions() {
         val tool = viewState.activeTool ?: return
         val colorHex = viewState.toolColors[tool]
+        val size: Float? = when (tool) {
+            ReaderAnnotationTool.ink -> this.activeLineWidth
+            ReaderAnnotationTool.text -> this.activeFontSize
+            ReaderAnnotationTool.eraser -> this.activeEraserSize
+            else -> null
+        }
 
         val args = ReaderColorPickerArgs(
             tool = tool,
             colorHex = colorHex,
+            size = size,
         )
         ScreenArguments.readerColorPickerArgs = args
         if (isTablet) {
@@ -2455,26 +2665,75 @@ class ReaderViewModel @Inject constructor(
     }
 
     private fun setColor(color: String, key: String) {
-        val values =
-            mapOf(KeyBaseKeyPair(key = FieldKeys.Item.Annotation.color, baseKey = null) to color)
-        val request = editItemFieldsDbRequestFactory.create(
+        editAnnotation(key = key, color = color)
+    }
+
+    private fun editAnnotation(
+        key: String,
+        color: String? = null,
+        fontSize: Float? = null,
+        lineWidth: Float? = null,
+        comment: String? = null,
+    ) {
+        val changes = annotationChanges(
             key = key,
-            libraryId = this.library.identifier,
-            fieldValues = values,
-        )
+            color = color,
+            fontSize = fontSize,
+            lineWidth = lineWidth,
+            comment = comment,
+        ) ?: return
 
         viewModelScope.launch {
-            perform(
-                dbWrapper = dbWrapperMain,
-                request = request
-            ).ifFailure {
-                Timber.e(it, "ReaderViewModel: can't set color $key")
-                updateState {
-                    copy(error = Error.cantUpdateAnnotation)
-                }
-                return@launch
+            readerWebCallChainExecutor.editAnnotation(changes)
+        }
+    }
+
+    private fun annotationChanges(
+        key: String,
+        color: String? = null,
+        fontSize: Float? = null,
+        lineWidth: Float? = null,
+        comment: String? = null,
+    ): JsonObject? {
+        val annotation = this.annotations[key]
+        if (annotation == null) {
+            Timber.w("ReaderViewModel: can't edit unknown annotation $key")
+            return null
+        }
+
+        val changes = JsonObject()
+        if (color != null) {
+            val hex = if (color.startsWith("#")) color else "#$color"
+            if (!hex.equals(annotation.displayColor, ignoreCase = true)) {
+                changes.addProperty("color", hex)
             }
         }
+
+        if (comment != null && comment != annotation.comment) {
+            changes.addProperty("comment", comment)
+        }
+
+        val position = JsonObject()
+        if (fontSize != null && annotation.type == AnnotationType.text
+            && fontSize.rounded(3) != (annotation.fontSize ?: 0f).rounded(3)
+        ) {
+            position.addProperty("fontSize", fontSize.rounded(3))
+        }
+        if (lineWidth != null && annotation.type == AnnotationType.ink
+            && lineWidth.rounded(3) != (annotation.lineWidth ?: 0f).rounded(3)
+        ) {
+            position.addProperty("width", lineWidth.rounded(3))
+        }
+        if (position.size() > 0) {
+            changes.add("position", position)
+            changes.addProperty("sortIndex", annotation.sortIndex)
+        }
+
+        if (changes.size() == 0) {
+            return null
+        }
+        changes.addProperty("id", key)
+        return changes
     }
 
     private var previousSidebarVisibilityState = false
@@ -2608,19 +2867,32 @@ class ReaderViewModel @Inject constructor(
 
     private fun update(readerSettings: ReaderSettings) {
         val previousSettings = defaults.getReaderSettings()
+        val wasDark = pdfReaderCurrentThemeEventStream.currentValue()!!.isDark
         defaults.setReaderSettings(readerSettings)
         updatePdfPageAppearanceMode(readerSettings)
+        val isThemeChanged = wasDark != pdfReaderCurrentThemeEventStream.currentValue()!!.isDark
         val shouldFitToContent = readerSettings.fitToContent && (!previousSettings.fitToContent
                 || previousSettings.contentMargin != readerSettings.contentMargin
                 || previousSettings.scrollMode != readerSettings.scrollMode)
-        updateAppearanceAccordingToSettings(isSettingsUpdate = true, shouldFitToContent = shouldFitToContent)
+        updateAppearanceAccordingToSettings(
+            isSettingsUpdate = true,
+            isThemeChanged = isThemeChanged,
+            shouldFitToContent = shouldFitToContent,
+        )
     }
 
-    private fun updateAppearanceAccordingToSettings(isSettingsUpdate: Boolean, shouldFitToContent: Boolean = false) {
+    private fun updateAppearanceAccordingToSettings(
+        isSettingsUpdate: Boolean,
+        isThemeChanged: Boolean,
+        shouldFitToContent: Boolean = false,
+    ) {
         viewModelScope.launch {
             val readerSettings = defaults.getReaderSettings()
             if (isSettingsUpdate) {
-                readerWebCallChainExecutor.updateInterface(pdfReaderCurrentThemeEventStream.currentValue()!!.isDark)
+                if (isThemeChanged) {
+                    readerWebCallChainExecutor.updateInterface(pdfReaderCurrentThemeEventStream.currentValue()!!.isDark)
+                    readerThumbnailsInvalidatedEventStream.emitAsync(Unit)
+                }
                 if (viewState.fileType == ReaderFileType.PDF || viewState.fileType == ReaderFileType.EPUB) {
                     readerWebCallChainExecutor.setSpreadMode(readerSettings.spreadsMode)
                 }
@@ -2744,48 +3016,11 @@ class ReaderViewModel @Inject constructor(
     }
 
     private fun setFontSize(key:String, fontSize: Float) {
-        val values = mapOf(KeyBaseKeyPair(key = FieldKeys.Item.Annotation.Position.fontSize, baseKey = null) to "$fontSize")
-        val request = editItemFieldsDbRequestFactory.create(
-            key = key,
-            libraryId = this.library.identifier,
-            fieldValues = values,
-        )
-
-        viewModelScope.launch {
-            perform(
-                dbWrapper = dbWrapperMain,
-                request = request
-            ).ifFailure {
-                Timber.e(it, "ReaderViewModel: can't set font size $key")
-                updateState {
-                    copy(error = Error.cantUpdateAnnotation)
-                }
-                return@launch
-            }
-        }
+        editAnnotation(key = key, fontSize = fontSize)
     }
 
     private fun setLineWidth(key:String, width: Float) {
-        val values = mapOf(KeyBaseKeyPair(key = FieldKeys.Item.Annotation.Position.lineWidth, baseKey = null) to width.rounded(3).toString())
-        val request = editItemFieldsDbRequestFactory.create(
-            key = key,
-            libraryId = this.library.identifier,
-            fieldValues = values,
-        )
-
-        viewModelScope.launch {
-            perform(
-                dbWrapper = dbWrapperMain,
-                request = request
-            ).ifFailure {
-                Timber.e(it, "ReaderViewModel: can't set line width $key")
-                updateState {
-                    copy(error = Error.cantUpdateAnnotation)
-                }
-                return@launch
-            }
-        }
-
+        editAnnotation(key = key, lineWidth = width)
     }
 
 }
@@ -2809,6 +3044,8 @@ data class ReaderViewState(
     val showPdfSearch: Boolean = false,
     val showSideBar: Boolean = false,
     val showCreationToolbar: Boolean = false,
+    val toolbarPosition: ReaderToolbarPosition = ReaderToolbarPosition.Start,
+    val isToolbarDragging: Boolean = false,
     val commentFocusKey: String? = null,
     val commentFocusText: String = "",
     val sidebarSliderSelectedOption: ReaderSliderOptions = ReaderSliderOptions.Annotations,
@@ -2828,9 +3065,14 @@ data class ReaderViewState(
     val canNavigateForward: Boolean = false,
     val fileType: ReaderFileType = ReaderFileType.EPUB,
     val isReaderLoading: Boolean = true,
+    val webViewGeneration: Int = 0,
     val annotationsUpdatedCounter: Int = 0,
     val readingModeEnabled: Boolean = false,
     val readingModeLoading: Boolean = false,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
+    val showSharePopup: Boolean = false,
+    val isExportingPdf: Boolean = false,
     ) : ViewState {
     fun isAnnotationSelected(annotationKey: String): Boolean {
         return this.selectedAnnotationKey == annotationKey
@@ -2843,6 +3085,11 @@ data class ReaderViewState(
 
     fun isPdfOrHtml(): Boolean {
         return fileType == ReaderFileType.PDF || fileType == ReaderFileType.HTML
+    }
+
+    /** The creation toolbar is docked at the very top, in place of the top bar. */
+    fun isToolbarPinned(): Boolean {
+        return showCreationToolbar && toolbarPosition == ReaderToolbarPosition.Pinned
     }
 
     fun isScrubberVisible(): Boolean {
@@ -2868,6 +3115,8 @@ sealed class ReaderViewEffect : ViewEffect {
         val showAnnotationPopup: Boolean
     ) : ReaderViewEffect()
 
+    data class ExportPdf(val file: File) : ReaderViewEffect()
+    object ShowPdfExportFailed : ReaderViewEffect()
     data class OpenWebpage(val url: String) : ReaderViewEffect()
     data class OnPageChanged(val currentPage: Int) : ReaderViewEffect()
 }
