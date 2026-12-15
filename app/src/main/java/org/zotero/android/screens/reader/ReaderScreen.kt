@@ -47,6 +47,7 @@ import org.zotero.android.screens.reader.annotation.ReaderAnnotationNavigationVi
 import org.zotero.android.screens.reader.annotationmore.ReaderAnnotationMoreNavigationView
 import org.zotero.android.screens.reader.colorpicker.ReaderColorPickerView
 import org.zotero.android.screens.reader.data.ReaderFileType
+import org.zotero.android.screens.reader.figure.ReaderFigureViewer
 import org.zotero.android.screens.reader.filter.ReaderFilterView
 import org.zotero.android.screens.reader.search.ReaderSearchScreen
 import org.zotero.android.screens.reader.search.ReaderSearchViewModel
@@ -307,6 +308,7 @@ internal fun ReaderScreen(
         ReaderSettingsView(viewState = viewState, viewModel = viewModel)
         ReaderColorPickerView(viewState = viewState, viewModel = viewModel)
         ReaderFilterView(viewState = viewState, viewModel = viewModel)
+        ReaderFigureViewer(viewState = viewState, viewModel = viewModel)
 
         if (viewState.isReaderLoading) {
             Box(Modifier.fillMaxSize()) {

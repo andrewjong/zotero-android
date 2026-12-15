@@ -292,6 +292,16 @@ class ReaderWebCallChainExecutor @Inject constructor(
                             )
                         }
 
+                        "onFigureTap" -> {
+                            // The params hold the figure's image, don't log them
+                            val params = data["params"].asJsonObject
+                            observable.emitAsync(
+                                Result.Success(
+                                    ReaderWebData.onFigureTap(params)
+                                )
+                            )
+                        }
+
                         "onViewContentInitialized" -> {
                             observable.emitAsync(
                                 Result.Success(
@@ -640,6 +650,7 @@ class ReaderWebCallChainExecutor @Inject constructor(
                 fitOnOpen = data.fitToContentOnOpen,
             )
         }
+        createReaderViewOptions.figureTap = data.figureTap
         createReaderViewOptions.displayColors = data.displayColors
 
         val appearanceString = if (isDark) {
@@ -726,6 +737,14 @@ class ReaderWebCallChainExecutor @Inject constructor(
         val options = if (margin != null) "{ margin: $margin }" else "null"
         return suspendCancellableCoroutine { cont ->
             readerWebViewHandler.evaluateJavascript("javascript:window.setContentFit($options);") {
+                cont.resume(Unit)
+            }
+        }
+    }
+
+    suspend fun setFigureTapEnabled(enabled: Boolean) {
+        return suspendCancellableCoroutine { cont ->
+            readerWebViewHandler.evaluateJavascript("javascript:setFigureTapEnabled({ enabled: $enabled });") {
                 cont.resume(Unit)
             }
         }

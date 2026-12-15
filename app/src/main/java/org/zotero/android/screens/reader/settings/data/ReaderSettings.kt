@@ -41,6 +41,7 @@ data class ReaderSettings(
     var pageWidth: Int,
     var fitToContent: Boolean = false,
     var contentMargin: PageContentMargin = PageContentMargin.SMALL,
+    var figureTap: Boolean = true,
 ) {
     companion object {
         fun default(): ReaderSettings {

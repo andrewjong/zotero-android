@@ -25,7 +25,9 @@ class DocumentWorkerWebCallChainExecutor(
     private val gson: Gson,
     private val fileStore: FileStore,
 ) {
-    class SDTGenerationException(message: String) : Exception(message)
+    open class SDTGenerationException(message: String) : Exception(message)
+    class RenderProcessGoneException :
+        SDTGenerationException("Document worker render process gone")
 
     private var webViewHandler: PdfWorkerWebViewHandler? = null
 
@@ -40,6 +42,8 @@ class DocumentWorkerWebCallChainExecutor(
     private var currentContinuation: kotlin.coroutines.Continuation<ByteArray>? = null
     private var currentOnProgress: ((Int) -> Unit)? = null
 
+    private var isRenderProcessGone = false
+
     fun start() {
         webViewExecutorScope.launch {
             try {
@@ -52,7 +56,8 @@ class DocumentWorkerWebCallChainExecutor(
                 webViewHandler?.load(
                     url = filePath,
                     onWebViewLoadPage = ::onIndexHtmlLoaded,
-                    processWebViewResponses = ::receiveMessage
+                    processWebViewResponses = ::receiveMessage,
+                    onRendererGone = ::onRendererGone,
                 )
                 Timber.i("DocumentWorkerWebCallChainExecutor: initialization started")
             } catch (e: Exception) {
@@ -62,8 +67,26 @@ class DocumentWorkerWebCallChainExecutor(
         }
     }
 
+    // Stops a generation that's still running, the executor can't be used afterwards
+    fun destroy() {
+        webViewExecutorScope.launch {
+            webViewHandler?.destroy()
+            webViewHandler = null
+        }
+    }
+
     private fun onIndexHtmlLoaded() {
         webViewHandler?.evaluateJavascript("javascript:initDocumentWorker(${BuildConfig.DEBUG})") {}
+    }
+
+    private fun onRendererGone() {
+        webViewExecutorScope.launch {
+            isRenderProcessGone = true
+            if (!pageLoaded.isCompleted) {
+                pageLoaded.completeExceptionally(RenderProcessGoneException())
+            }
+            failCurrent(RenderProcessGoneException())
+        }
     }
 
     suspend fun generateSDT(
@@ -89,6 +112,12 @@ class DocumentWorkerWebCallChainExecutor(
                     )
                 }', '${escapeJs(sourceHash)}', $passwordArg)"
             ) {}
+            // Nothing answers a request that was stored after the render process was lost
+            webViewExecutorScope.launch {
+                if (isRenderProcessGone) {
+                    failCurrent(RenderProcessGoneException())
+                }
+            }
         }
     }
 
@@ -165,10 +194,14 @@ class DocumentWorkerWebCallChainExecutor(
     }
 
     private fun failCurrent(message: String) {
+        failCurrent(SDTGenerationException(message))
+    }
+
+    private fun failCurrent(exception: SDTGenerationException) {
         val cont = currentContinuation ?: return
         currentContinuation = null
         currentRequestId = null
         currentOnProgress = null
-        cont.resumeWithException(SDTGenerationException(message))
+        cont.resumeWithException(exception)
     }
 }

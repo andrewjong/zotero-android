@@ -80,6 +80,7 @@ internal class ReaderSettingsViewModel @Inject constructor(
                     pageWidth = readerSettings.pageWidth.toFloat(),
                     selectedFitToContentOption = convertFitToContent(readerSettings.fitToContent),
                     selectedContentMarginOption = convert(readerSettings.contentMargin),
+                    selectedFigureTapOption = convertFigureTap(readerSettings.figureTap),
                     fileType = loadedArgs.fileType,
                     readingModeEnabled = loadedArgs.readingModeEnabled,
                 )
@@ -165,6 +166,14 @@ internal class ReaderSettingsViewModel @Inject constructor(
         }
     }
 
+    private fun convertFigureTap(figureTap: Boolean): ReaderSettingsOptions {
+        return if (figureTap) {
+            ReaderSettingsOptions.FigureTapOn
+        } else {
+            ReaderSettingsOptions.FigureTapOff
+        }
+    }
+
     fun onOptionSelected(optionOrdinal: Int) {
         val option = ReaderSettingsOptions.entries[optionOrdinal]
 
@@ -201,6 +210,12 @@ internal class ReaderSettingsViewModel @Inject constructor(
             ReaderSettingsOptions.ContentMarginMedium, ReaderSettingsOptions.ContentMarginLarge -> {
                 updateState {
                     copy(selectedContentMarginOption = option)
+                }
+            }
+
+            ReaderSettingsOptions.FigureTapOff, ReaderSettingsOptions.FigureTapOn -> {
+                updateState {
+                    copy(selectedFigureTapOption = option)
                 }
             }
         }
@@ -315,6 +330,13 @@ internal class ReaderSettingsViewModel @Inject constructor(
             ReaderSettingsOptions.ContentMarginLarge -> {
                 readerSettings.contentMargin = PageContentMargin.LARGE
             }
+
+            ReaderSettingsOptions.FigureTapOff -> {
+                readerSettings.figureTap = false
+            }
+            ReaderSettingsOptions.FigureTapOn -> {
+                readerSettings.figureTap = true
+            }
         }
     }
 
@@ -339,6 +361,7 @@ internal data class ReaderSettingsViewState(
     val pageWidth: Float = 0f,
     val selectedFitToContentOption: ReaderSettingsOptions = ReaderSettingsOptions.FitToContentOff,
     val selectedContentMarginOption: ReaderSettingsOptions = ReaderSettingsOptions.ContentMarginSmall,
+    val selectedFigureTapOption: ReaderSettingsOptions = ReaderSettingsOptions.FigureTapOn,
     val isDark: Boolean = false,
     val fileType: ReaderFileType = ReaderFileType.EPUB,
     val readingModeEnabled: Boolean = false,
@@ -372,6 +395,10 @@ internal data class ReaderSettingsViewState(
         ReaderSettingsOptions.ContentMarginSmall,
         ReaderSettingsOptions.ContentMarginMedium,
         ReaderSettingsOptions.ContentMarginLarge,
+    )
+    val figureTapOptions = listOf(
+        ReaderSettingsOptions.FigureTapOff,
+        ReaderSettingsOptions.FigureTapOn,
     )
 
 }

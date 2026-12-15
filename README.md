@@ -36,6 +36,12 @@ Upstream only stores the page number. This fork stores each PDF's zoom and scrol
 **Double-tap the gutter to fit both columns**
 On two-column papers, double-tapping the space between the columns zooms to show both columns, instead of zooming into one. Taps on text behave as before.
 
+**Tap Figures to Zoom** (reader **Aa** settings → *Tap Figures to Zoom*, PDFs only, on by default)
+A single finger tap on a figure or table opens it full screen in a zoomable viewer. Taps anywhere else behave as before.
+- In the viewer, double-tap or pinch zooms, drag pans, and a single tap or Back closes it.
+- Figures and tables are found through the structured text that Reading Mode also uses. It's generated in the background a few seconds after a PDF opens for the first time and kept on the device (up to 100 MB, least recently used documents are dropped first). Until it's ready, taps on figures behave as before.
+- Off in Reading Mode and while an annotation tool is selected.
+
 **Ignore swipes from the screen edge**
 Boox's own gesture navigation (back, home, notification shade) also sends the swipe to the app, so the page used to pan along with every system gesture. Finger touches that start within 32 dp of a screen edge are now held back: if the finger moves, the touch is dropped. Edge *taps* (page turns), long presses and two-finger gestures still work. The stylus is not affected.
 
@@ -83,6 +89,7 @@ Includes [Gregor Lichtner's fix from zotero/zotero-android#322](https://github.c
 | Show Items from Subcollections | [zotero-android#354](https://github.com/zotero/zotero-android/pull/354) |
 | Batch download ANR fix, progress strip and notification | [zotero-android#355](https://github.com/zotero/zotero-android/pull/355) |
 | Collection sidebar expansion | [zotero-android#322](https://github.com/zotero/zotero-android/pull/322) (by Gregor Lichtner) + follow-up |
+| Tap Figures to Zoom | fork only for now |
 | Edge swipes, selection fixes, font-size selection offset, ImageDecoder crash | fork only for now |
 | Highlight opacity and redder orange | fork only (e-ink specific) |
 

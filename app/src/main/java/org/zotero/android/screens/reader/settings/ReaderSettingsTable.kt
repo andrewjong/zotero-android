@@ -50,6 +50,15 @@ internal fun ReaderSettingsTable(
                 )
             }
         }
+        // Figures open from the PDF pages, Reading Mode shows them inline
+        if (viewState.fileType == ReaderFileType.PDF && !viewState.readingModeEnabled) {
+            readerSettingsSettingRow(
+                titleResId = Strings.pdf_settings_figure_tap_title,
+                options = viewState.figureTapOptions,
+                selectedOption = viewState.selectedFigureTapOption,
+                optionSelected = viewModel::onOptionSelected
+            )
+        }
         if ((viewState.fileType == ReaderFileType.PDF && !viewState.readingModeEnabled) || viewState.fileType == ReaderFileType.EPUB) {
             readerSettingsSettingRow(
                 titleResId = Strings.pdf_settings_spreads_title,

@@ -109,6 +109,10 @@
     <string name="pdf_settings_content_margin_medium">Medium</string>
     <string name="pdf_settings_content_margin_large">Large</string>
 
+    <string name="pdf_settings_figure_tap_title">Tap Figures to Zoom</string>
+    <string name="pdf_settings_figure_tap_off">Off</string>
+    <string name="pdf_settings_figure_tap_on">On</string>
+
     <string name="login_open_in_browser">Open in Browser</string>
 
     <string name="pdf_settings_line_height_title">Line height</string>

@@ -5,7 +5,10 @@ import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.RectF
+import android.util.Base64
 import androidx.compose.ui.text.TextStyle
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -28,6 +31,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.greenrobot.eventbus.EventBus
 import org.greenrobot.eventbus.Subscribe
 import org.greenrobot.eventbus.ThreadMode
@@ -38,6 +42,7 @@ import org.zotero.android.architecture.Result
 import org.zotero.android.architecture.ScreenArguments
 import org.zotero.android.architecture.ViewEffect
 import org.zotero.android.architecture.ViewState
+import org.zotero.android.architecture.coroutines.Dispatchers
 import org.zotero.android.architecture.ifFailure
 import org.zotero.android.architecture.navigation.NavigationParamsMarshaller
 import org.zotero.android.architecture.navigation.toolbar.data.SyncProgressHandler
@@ -98,6 +103,7 @@ import org.zotero.android.screens.reader.data.ReaderPage
 import org.zotero.android.screens.reader.data.ReaderPdfViewState
 import org.zotero.android.screens.reader.data.ReaderWebData
 import org.zotero.android.screens.reader.data.ReaderWebError
+import org.zotero.android.screens.reader.figure.data.ReaderFigureViewerArgs
 import org.zotero.android.screens.reader.filter.data.ReaderFilterArgs
 import org.zotero.android.screens.reader.filter.data.ReaderFilterResult
 import org.zotero.android.screens.reader.search.data.ReaderSearchResultSelected
@@ -141,6 +147,8 @@ import kotlin.math.roundToInt
 private const val TRIM_MEMORY_AFTER_NAVIGATION_DELAY_MS = 1500L
 private const val RENDERER_GONE_WINDOW_MS = 60_000L
 private const val MAX_RENDERER_RECOVERIES_IN_WINDOW = 3
+// Lets the document render before the worker starts generating its SDT pack
+private const val SDT_PACK_GENERATION_DELAY_MS = 3000L
 
 @HiltViewModel
 class ReaderViewModel @Inject constructor(
@@ -167,6 +175,7 @@ class ReaderViewModel @Inject constructor(
     private val progressHandler: SyncProgressHandler,
     private val documentWorkerController: DocumentWorkerController,
     private val pdfWorkerExportController: PdfWorkerExportController,
+    private val dispatchers: Dispatchers,
 
     stateHandle: SavedStateHandle,
 ) : BaseViewModel2<ReaderViewState, ReaderViewEffect>(ReaderViewState())  {
@@ -1619,6 +1628,7 @@ class ReaderViewModel @Inject constructor(
                     contentFitMargin = contentFitMargin,
                     // A zoom the user chose for this document takes precedence over fitting
                     fitToContentOnOpen = savedPdfViewState == null,
+                    figureTap = page is ReaderPage.pdf && readerSettings.figureTap,
                     displayColors = AnnotationsConfig.displayColors,
                 )
                 readerWebCallChainExecutor.loadDocument(
@@ -1748,6 +1758,12 @@ class ReaderViewModel @Inject constructor(
         val successValue = (result as Result.Success).value
         when (successValue) {
             ReaderWebData.loadDocument -> {
+                // A page that was just loaded has no SDT pack. The job of the previous page isn't
+                // cancelled, it still caches the pack it generates and the job started for this page
+                // reads it from there
+                sdtPackJob = null
+                didSetSDTPack = false
+                readerPageGeneration++
                 load()
             }
 
@@ -1808,6 +1824,10 @@ class ReaderViewModel @Inject constructor(
                 onDocumentUserGestureDetected()
             }
 
+            is ReaderWebData.onFigureTap -> {
+                onFigureTap(successValue.params)
+            }
+
             ReaderWebData.onViewContentInitialized -> {
                 val tool = viewState.activeTool
                 val color = tool?.let { viewState.toolColors[it] }
@@ -1822,6 +1842,7 @@ class ReaderViewModel @Inject constructor(
                     copy(isReaderLoading = false)
                 }
                 readerWebCallChainExecutor.updateInterface(pdfReaderCurrentThemeEventStream.currentValue()!!.isDark)
+                loadSDTPackForFigureTap()
             }
 
             is ReaderWebData.setReadingModeEnabled -> {
@@ -2782,7 +2803,80 @@ class ReaderViewModel @Inject constructor(
         }
     }
 
+    private val sdtPackMutex = Mutex()
     private var didSetSDTPack = false
+    private var sdtPackJob: Job? = null
+    private var readerPageGeneration = 0
+
+    // Setting the pack again would drop the document the reader loaded from it, so Reading Mode and
+    // figure tap share this one guarded path
+    private suspend fun ensureSDTPackSet(
+        pageGeneration: Int = readerPageGeneration
+    ) = sdtPackMutex.withLock {
+        if (didSetSDTPack) {
+            return@withLock
+        }
+        val pack = documentWorkerController.getOrGenerateSDTPack(
+            file = this@ReaderViewModel.originalFile,
+            onProgress = { progress ->
+                Timber.i("ReaderViewModel: SDT generation progress: $progress")
+            },
+        )
+        // A page that was reloaded in the meantime may not have its view yet
+        check(pageGeneration == readerPageGeneration) {
+            "Reader page was reloaded while the SDT pack was loading"
+        }
+        // Set before the pack is sent, a job that's cancelled while sending has still sent it. A page
+        // that's reloaded in the meantime resets the flag
+        didSetSDTPack = true
+        try {
+            readerWebCallChainExecutor.setSDTPack(
+                bytesBase64 = Base64.encodeToString(pack.bytes, Base64.NO_WRAP),
+                packVersion = pack.packVersion,
+                schemaMajorVersion = pack.schemaMajorVersion,
+            )
+        } catch (e: OutOfMemoryError) {
+            // The call couldn't be put together, so nothing was sent
+            didSetSDTPack = false
+            throw e
+        }
+    }
+
+    // Figures and tables are found through the SDT pack, until it's set their taps are normal taps
+    private fun loadSDTPackForFigureTap() {
+        if (viewState.fileType != ReaderFileType.PDF || !defaults.getReaderSettings().figureTap) {
+            return
+        }
+        if (didSetSDTPack || sdtPackJob?.isActive == true) {
+            return
+        }
+        val pageGeneration = readerPageGeneration
+        sdtPackJob = viewModelScope.launch {
+            try {
+                if (!documentWorkerController.isSDTPackCached(this@ReaderViewModel.originalFile)) {
+                    delay(SDT_PACK_GENERATION_DELAY_MS)
+                    if (!defaults.getReaderSettings().figureTap) {
+                        return@launch
+                    }
+                    if (rendererGoneTimestamps.isNotEmpty()
+                        || documentWorkerController.didSDTGenerationLoseRenderProcess(this@ReaderViewModel.originalFile)
+                    ) {
+                        // Generating next to a reader that already lost its web content process, or
+                        // again after a generation for this document lost it, could lose it again.
+                        // Reading Mode still generates the pack when it's asked for
+                        return@launch
+                    }
+                }
+                ensureSDTPackSet(pageGeneration)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "ReaderViewModel: failed to load SDT pack for figure tap")
+            } catch (e: OutOfMemoryError) {
+                Timber.w("ReaderViewModel: not enough memory to load SDT pack for figure tap")
+            }
+        }
+    }
 
     fun toggleReadingMode() {
         val enable = !viewState.readingModeEnabled
@@ -2798,21 +2892,7 @@ class ReaderViewModel @Inject constructor(
                     updateState {
                         copy(readingModeLoading = true)
                     }
-                    val pack = documentWorkerController.getOrGenerateSDTPack(
-                        file = this@ReaderViewModel.originalFile,
-                        onProgress = { progress ->
-                            Timber.i("ReaderViewModel: SDT generation progress: $progress")
-                        },
-                    )
-                    readerWebCallChainExecutor.setSDTPack(
-                        bytesBase64 = android.util.Base64.encodeToString(
-                            pack.bytes,
-                            android.util.Base64.NO_WRAP
-                        ),
-                        packVersion = pack.packVersion,
-                        schemaMajorVersion = pack.schemaMajorVersion,
-                    )
-                    didSetSDTPack = true
+                    ensureSDTPackSet()
                     updateState {
                         copy(readingModeLoading = false)
                     }
@@ -2831,6 +2911,56 @@ class ReaderViewModel @Inject constructor(
                     copy(readingModeLoading = false, error = Error.readingModeUnavailable)
                 }
             }
+        }
+    }
+
+    private var figureViewerJob: Job? = null
+
+    private fun onFigureTap(params: JsonObject) {
+        if (viewState.figureViewerArgs != null || figureViewerJob?.isActive == true) {
+            return
+        }
+        if (viewState.fileType != ReaderFileType.PDF || viewState.readingModeEnabled
+            || viewState.activeTool != null
+        ) {
+            // The reader sent this in place of a backdrop tap, which would have toggled the bars
+            decideTopBarAndBottomBarVisibility()
+            return
+        }
+        val image = params["image"]?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+        figureViewerJob = viewModelScope.launch {
+            val bitmap = withContext(dispatchers.default) {
+                decodeFigureImage(image)
+            }
+            if (bitmap == null) {
+                Timber.w("ReaderViewModel: could not decode figure image")
+                // Same as when the reader can't render the figure
+                decideTopBarAndBottomBarVisibility()
+                return@launch
+            }
+            updateState {
+                copy(figureViewerArgs = ReaderFigureViewerArgs(bitmap = bitmap))
+            }
+        }
+    }
+
+    private fun decodeFigureImage(image: String): Bitmap? {
+        return try {
+            val decodedBytes = Base64.decode(image.substringAfter(","), Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(decodedBytes, 0, decodedBytes.size)
+        } catch (e: IllegalArgumentException) {
+            null
+        } catch (e: OutOfMemoryError) {
+            Timber.w("ReaderViewModel: not enough memory to decode figure image")
+            null
+        }
+    }
+
+    fun closeFigureViewer() {
+        updateState {
+            copy(
+                figureViewerArgs = null
+            )
         }
     }
 
@@ -2878,6 +3008,7 @@ class ReaderViewModel @Inject constructor(
             isSettingsUpdate = true,
             isThemeChanged = isThemeChanged,
             shouldFitToContent = shouldFitToContent,
+            isFigureTapChanged = previousSettings.figureTap != readerSettings.figureTap,
         )
     }
 
@@ -2885,6 +3016,7 @@ class ReaderViewModel @Inject constructor(
         isSettingsUpdate: Boolean,
         isThemeChanged: Boolean,
         shouldFitToContent: Boolean = false,
+        isFigureTapChanged: Boolean = false,
     ) {
         viewModelScope.launch {
             val readerSettings = defaults.getReaderSettings()
@@ -2906,6 +3038,15 @@ class ReaderViewModel @Inject constructor(
                     )
                     if (shouldFitToContent) {
                         readerWebCallChainExecutor.fitToContent(readerSettings.contentMargin.fraction)
+                    }
+                    if (isFigureTapChanged) {
+                        readerWebCallChainExecutor.setFigureTapEnabled(readerSettings.figureTap)
+                        if (readerSettings.figureTap) {
+                            loadSDTPackForFigureTap()
+                        } else if (!viewState.readingModeLoading) {
+                            // Reading Mode isn't waiting for the pack, so it's not needed anymore
+                            sdtPackJob?.cancel()
+                        }
                     }
                 }
                 if (viewState.fileType == ReaderFileType.EPUB || viewState.readingModeEnabled) {
@@ -3058,6 +3199,7 @@ data class ReaderViewState(
     val readerSettingsArgs: ReaderSettingsArgs? = null,
     val readerColorPickerArgs: ReaderColorPickerArgs? = null,
     val readerFilterArgs: ReaderFilterArgs? = null,
+    val figureViewerArgs: ReaderFigureViewerArgs? = null,
     val toolColors: Map<ReaderAnnotationTool, String> = emptyMap(),
     val focusDocumentLocationAnnotationKey: String? = null,
     val pageProgress: String? = null,

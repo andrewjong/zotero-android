@@ -26,4 +26,7 @@ enum class ReaderSettingsOptions(@StringRes val optionStringId: Int) {
     ContentMarginSmall(Strings.pdf_settings_content_margin_small),
     ContentMarginMedium(Strings.pdf_settings_content_margin_medium),
     ContentMarginLarge(Strings.pdf_settings_content_margin_large),
+
+    FigureTapOff(Strings.pdf_settings_figure_tap_off),
+    FigureTapOn(Strings.pdf_settings_figure_tap_on),
 }

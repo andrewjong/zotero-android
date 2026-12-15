@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
 import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebMessage
 import android.webkit.WebMessagePort
@@ -29,7 +30,12 @@ class PdfWorkerWebViewHandler(
     var referrer: String? = null
 
     @SuppressLint("SetJavaScriptEnabled")
-    fun load(url: String, onWebViewLoadPage: () -> Unit, processWebViewResponses: ((message: WebMessage) -> Unit)? = null) {
+    fun load(
+        url: String,
+        onWebViewLoadPage: () -> Unit,
+        processWebViewResponses: ((message: WebMessage) -> Unit)? = null,
+        onRendererGone: (() -> Unit)? = null,
+    ) {
         uiMainCoroutineScope.launch {
             webView = WebView(context)
             webView.settings.javaScriptEnabled = true
@@ -54,6 +60,19 @@ class PdfWorkerWebViewHandler(
                     request: WebResourceRequest?
                 ): Boolean {
                     return false
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView,
+                    detail: RenderProcessGoneDetail
+                ): Boolean {
+                    if (onRendererGone == null) {
+                        return super.onRenderProcessGone(view, detail)
+                    }
+                    Timber.e("PdfWorkerWebViewHandler: render process gone, didCrash=${detail.didCrash()}")
+                    onRendererGone()
+                    // The app is terminated if any of its WebViews leaves this unhandled
+                    return true
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {

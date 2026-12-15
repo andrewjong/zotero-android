@@ -3,6 +3,7 @@ package org.zotero.android.architecture
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import com.google.gson.JsonParser
 import org.zotero.android.database.objects.AnnotationsConfig
 import org.zotero.android.files.DataMarshaller
 import org.zotero.android.pdf.data.PDFSettings
@@ -586,6 +587,10 @@ open class Defaults @Inject constructor(
         }
         if (settings.contentMargin == null) {
             settings.contentMargin = PageContentMargin.SMALL
+        }
+        // Gson reads a boolean that was never saved as false, but this one is on by default
+        if (!JsonParser.parseString(json).asJsonObject.has("figureTap")) {
+            settings.figureTap = true
         }
         if (settings.lineHeight <= 0f) {
             settings.lineHeight = 1.2f
