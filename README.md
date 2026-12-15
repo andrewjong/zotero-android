@@ -24,6 +24,8 @@ PDFs open zoomed so that the page body fills the screen. Blank margins, the rota
 - The content area is detected by rendering a sample of pages at low resolution and measuring where the ink is.
 - Running headers underlined by a full-width rule (CoRL, ICML, ICLR and some journals) are trimmed as well.
 - In horizontal scroll mode both axes are fitted, otherwise the width. Edge-tap page turns keep the fitted zoom.
+- In landscape, horizontal scroll mode fits a portrait page to the screen width instead of shrinking it to the height. Edge taps then step through the page before turning it.
+- Turning the device to landscape hides the bars, in either scroll mode (a tap in the middle of the page brings them back).
 - **Content Margin** setting: None, Small (1%), Medium (4%) or Large (8%) of the screen kept around the content.
 - Changing either setting refits the open document. A fit is recomputed for the current screen size each time a document opens.
 - **Double-tap returns to the fit** after you zoom or pan. Double-tapping a fitted page zooms into the tapped block, so double-tap toggles between the two.

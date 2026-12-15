@@ -2754,6 +2754,22 @@ class ReaderViewModel @Inject constructor(
         }
     }
 
+    private var wasLandscape: Boolean? = null
+
+    // Turning the device to landscape hides the bars once. A tap brings them back as usual
+    fun onLandscapeChanged(isLandscape: Boolean) {
+        val turnedToLandscape = wasLandscape == false && isLandscape
+        wasLandscape = isLandscape
+        if (!turnedToLandscape || !viewState.canHideBarsForLandscape()
+            || !defaults.getReaderSettings().fitToContent
+        ) {
+            return
+        }
+        // The next tap restores the sidebar to this
+        previousSidebarVisibilityState = false
+        setTopBarVisibility(false)
+    }
+
     fun onDocumentUserGestureDetected() {
         if (viewState.fileType != ReaderFileType.PDF) {
             return
@@ -3094,6 +3110,14 @@ data class ReaderViewState(
 
     fun isScrubberVisible(): Boolean {
         return fileType == ReaderFileType.PDF && !readingModeEnabled && isTopBarVisible && !isScrubberSuppressedByScroll
+    }
+
+    /** Whether the bars can go without taking away a control that is in use. */
+    fun canHideBarsForLandscape(): Boolean {
+        return fileType == ReaderFileType.PDF && !isReaderLoading && isTopBarVisible
+            && !readingModeEnabled && !readingModeLoading
+            && activeTool == null && !showCreationToolbar
+            && !showSideBar && !showPdfSearch && !showSharePopup
     }
 
 

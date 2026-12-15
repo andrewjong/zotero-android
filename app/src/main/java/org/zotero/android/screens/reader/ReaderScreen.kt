@@ -3,6 +3,7 @@ package org.zotero.android.screens.reader
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
+import android.content.res.Configuration
 import android.content.res.Resources
 import android.util.TypedValue
 import android.widget.Toast
@@ -31,6 +32,7 @@ import androidx.compose.runtime.livedata.observeAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
@@ -90,6 +92,11 @@ internal fun ReaderScreen(
 
     val activity = LocalActivity.current ?: return
     val currentView = LocalView.current
+
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    LaunchedEffect(isLandscape) {
+        viewModel.onLandscapeChanged(isLandscape)
+    }
 
     ObserveLifecycleEvent { event ->
         when (event) {
